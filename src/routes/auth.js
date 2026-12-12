@@ -1,5 +1,6 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
+import { createHash, randomBytes } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { getRequiredEnv } from "../config/env.js";
 import { requireAuth } from "../middleware/requireAuth.js";
@@ -15,6 +16,56 @@ function createToken(user) {
     subject: user.id,
     expiresIn: "1h",
   });
+}
+
+function escapeHtml(value) {
+  return value.replace(/[&<>"']/g, (character) => {
+    const entities = {
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    };
+    return entities[character];
+  });
+}
+
+async function sendVerificationEmail(user, token) {
+  const verificationUrl = new URL("/api/auth/verify-email", getRequiredEnv("API_URL"));
+  verificationUrl.searchParams.set("token", token);
+  const safeName = escapeHtml(user.name);
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${getRequiredEnv("RESEND_API_KEY")}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: getRequiredEnv("EMAIL_FROM"),
+      to: [user.email],
+      subject: "Verify your email address",
+      html: `<p>Hi ${safeName},</p><p>Please verify your email address to finish creating your account.</p><p><a href="${verificationUrl.toString()}">Verify email address</a></p><p>This link expires in 24 hours.</p>`,
+      text: `Hi ${user.name},\n\nVerify your email address to finish creating your account:\n${verificationUrl.toString()}\n\nThis link expires in 24 hours.`,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Resend rejected verification email with status ${response.status}`);
+  }
+}
+
+function verificationPage(res, { verified, frontendUrl }) {
+  const title = verified ? "Email verified" : "Verification link invalid";
+  const message = verified
+    ? "Your email address has been verified. You can now sign in."
+    : "This verification link is invalid or has expired. Please register again or contact support.";
+  const safeFrontendUrl = escapeHtml(frontendUrl);
+
+  return res
+    .status(verified ? 200 : 400)
+    .type("html")
+    .send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body><main><h1>${title}</h1><p>${message}</p><a href="${safeFrontendUrl}">Return to website</a></main></body></html>`);
 }
 
 authRouter.post("/register", async (req, res) => {
@@ -56,7 +107,18 @@ authRouter.post("/register", async (req, res) => {
   }
 
   const passwordHash = await bcrypt.hash(password, 12);
-  const user = await User.create({ name, email, phone, role, passwordHash });
+  const token = randomBytes(32).toString("hex");
+  const user = await User.create({
+    name,
+    email,
+    phone,
+    role,
+    passwordHash,
+    emailVerified: false,
+    emailVerificationTokenHash: createHash("sha256").update(token).digest("hex"),
+    emailVerificationExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+  });
+
   if (role === "pandit") {
     await PanditProfile.create({
       userId: user.id,
@@ -66,10 +128,54 @@ authRouter.post("/register", async (req, res) => {
     });
   }
 
+  try {
+    await sendVerificationEmail(user, token);
+  } catch (error) {
+    const cleanupResults = await Promise.allSettled([
+      User.deleteOne({ _id: user._id }),
+      role === "pandit"
+        ? PanditProfile.deleteOne({ userId: user.id })
+        : Promise.resolve(),
+    ]);
+    if (cleanupResults.some((result) => result.status === "rejected")) {
+      console.error("Failed to clean up account after verification email delivery failed");
+    }
+    console.error("Verification email delivery failed:", error.message);
+    return res.status(502).json({
+      message: "Could not send verification email. Please try again.",
+    });
+  }
+
   return res.status(201).json({
-    token: createToken(user),
-    user: serializeUser(user),
+    message: "Check Your Email",
+    details: `We've sent a verification link to "${email}".`,
   });
+});
+
+authRouter.get("/verify-email", async (req, res) => {
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const frontendUrl = getRequiredEnv("FRONTEND_URL").replace(/\/+$/, "");
+
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    return verificationPage(res, { verified: false, frontendUrl });
+  }
+
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const user = await User.findOne({
+    emailVerificationTokenHash: tokenHash,
+    emailVerificationExpiresAt: { $gt: new Date() },
+  }).select("+emailVerificationTokenHash +emailVerificationExpiresAt");
+
+  if (!user) {
+    return verificationPage(res, { verified: false, frontendUrl });
+  }
+
+  user.emailVerified = true;
+  user.emailVerificationTokenHash = undefined;
+  user.emailVerificationExpiresAt = undefined;
+  await user.save();
+
+  return verificationPage(res, { verified: true, frontendUrl });
 });
 
 authRouter.post("/login", async (req, res) => {
@@ -85,6 +191,10 @@ authRouter.post("/login", async (req, res) => {
   const user = await User.findOne({ email }).select("+passwordHash");
   if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
     return res.status(401).json({ message: "Invalid email or password" });
+  }
+
+  if (!user.emailVerified) {
+    return res.status(403).json({ message: "Please verify your email before signing in" });
   }
 
   return res.json({
