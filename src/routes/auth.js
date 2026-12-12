@@ -61,17 +61,10 @@ async function sendVerificationEmail(user, token) {
   }
 }
 
-function verificationPage(res, { verified, frontendUrl }) {
-  const title = verified ? "Email verified" : "Verification link invalid";
-  const message = verified
-    ? "Your email address has been verified. You can now sign in."
-    : "This verification link is invalid or has expired. Please register again or contact support.";
-  const safeFrontendUrl = escapeHtml(frontendUrl);
-
-  return res
-    .status(verified ? 200 : 400)
-    .type("html")
-    .send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head><body><main><h1>${title}</h1><p>${message}</p><a href="${safeFrontendUrl}">Return to website</a></main></body></html>`);
+function redirectAfterVerification(res, status) {
+  const frontendUrl = new URL(getRequiredEnv("FRONTEND_URL"));
+  frontendUrl.searchParams.set("emailVerification", status);
+  return res.redirect(302, frontendUrl.toString());
 }
 
 authRouter.post("/register", async (req, res) => {
@@ -160,10 +153,9 @@ authRouter.post("/register", async (req, res) => {
 
 authRouter.get("/verify-email", async (req, res) => {
   const token = typeof req.query.token === "string" ? req.query.token : "";
-  const frontendUrl = getRequiredEnv("FRONTEND_URL").replace(/\/+$/, "");
 
   if (!/^[a-f0-9]{64}$/i.test(token)) {
-    return verificationPage(res, { verified: false, frontendUrl });
+    return redirectAfterVerification(res, "invalid");
   }
 
   const tokenHash = createHash("sha256").update(token).digest("hex");
@@ -173,7 +165,7 @@ authRouter.get("/verify-email", async (req, res) => {
   }).select("+emailVerificationTokenHash +emailVerificationExpiresAt");
 
   if (!user) {
-    return verificationPage(res, { verified: false, frontendUrl });
+    return redirectAfterVerification(res, "invalid");
   }
 
   user.emailVerified = true;
@@ -181,7 +173,7 @@ authRouter.get("/verify-email", async (req, res) => {
   user.emailVerificationExpiresAt = undefined;
   await user.save();
 
-  return verificationPage(res, { verified: true, frontendUrl });
+  return redirectAfterVerification(res, "success");
 });
 
 authRouter.post("/login", async (req, res) => {
