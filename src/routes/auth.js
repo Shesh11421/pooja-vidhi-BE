@@ -34,24 +34,30 @@ function escapeHtml(value) {
 async function sendVerificationEmail(user, token) {
   const verificationUrl = new URL("/api/auth/verify-email", getRequiredEnv("API_URL"));
   verificationUrl.searchParams.set("token", token);
+  const emailFrom = getRequiredEnv("EMAIL_FROM").trim();
+  const senderMatch = emailFrom.match(/^(.*?)\s*<([^<>]+)>$/);
+  const sender = senderMatch
+    ? { name: senderMatch[1].trim(), email: senderMatch[2].trim() }
+    : { email: emailFrom };
   const safeName = escapeHtml(user.name);
-  const response = await fetch("https://api.resend.com/emails", {
+  const response = await fetch("https://api.brevo.com/v3/smtp/email", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${getRequiredEnv("RESEND_API_KEY")}`,
+      "api-key": getRequiredEnv("BREVO_API_KEY"),
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      from: getRequiredEnv("EMAIL_FROM"),
-      to: [user.email],
+      sender,
+      to: [{ email: user.email, name: user.name }],
       subject: "Verify your email address",
-      html: `<p>Hi ${safeName},</p><p>Please verify your email address to finish creating your account.</p><p><a href="${verificationUrl.toString()}">Verify email address</a></p><p>This link expires in 24 hours.</p>`,
-      text: `Hi ${user.name},\n\nVerify your email address to finish creating your account:\n${verificationUrl.toString()}\n\nThis link expires in 24 hours.`,
+      htmlContent: `<p>Hi ${safeName},</p><p>Please verify your email address to finish creating your account.</p><p><a href="${verificationUrl.toString()}">Verify email address</a></p><p>This link expires in 24 hours.</p>`,
+      textContent: `Hi ${user.name},\n\nVerify your email address to finish creating your account:\n${verificationUrl.toString()}\n\nThis link expires in 24 hours.`,
     }),
   });
 
   if (!response.ok) {
-    throw new Error(`Resend rejected verification email with status ${response.status}`);
+    const details = (await response.text()).slice(0, 500);
+    throw new Error(`Brevo rejected verification email with status ${response.status}: ${details}`);
   }
 }
 
