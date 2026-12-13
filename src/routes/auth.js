@@ -32,7 +32,7 @@ function escapeHtml(value) {
 }
 
 async function sendVerificationEmail(user, token) {
-  const verificationUrl = new URL("/api/auth/verify-email", getRequiredEnv("API_URL"));
+  const verificationUrl = new URL("/auth/confirm", getRequiredEnv("FRONTEND_URL"));
   verificationUrl.searchParams.set("token", token);
   const emailFrom = getRequiredEnv("EMAIL_FROM").trim();
   const senderMatch = emailFrom.match(/^(.*?)\s*<([^<>]+)>$/);
@@ -61,10 +61,36 @@ async function sendVerificationEmail(user, token) {
   }
 }
 
-function redirectAfterVerification(res, status) {
-  const frontendUrl = new URL(getRequiredEnv("FRONTEND_URL"));
-  frontendUrl.searchParams.set("emailVerification", status);
+function redirectAfterVerification(res, status, token) {
+  const frontendUrl = new URL("/auth/confirm", getRequiredEnv("FRONTEND_URL"));
+  if (status) frontendUrl.searchParams.set("emailVerification", status);
+  if (token) frontendUrl.searchParams.set("token", token);
   return res.redirect(302, frontendUrl.toString());
+}
+
+async function verifyEmailToken(token) {
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    return null;
+  }
+
+  const tokenHash = createHash("sha256")
+    .update(token.toLowerCase())
+    .digest("hex");
+  const user = await User.findOne({
+    emailVerificationTokenHash: tokenHash,
+    emailVerificationExpiresAt: { $gt: new Date() },
+  }).select("+emailVerificationTokenHash +emailVerificationExpiresAt");
+
+  if (!user) {
+    return null;
+  }
+
+  user.emailVerified = true;
+  user.emailVerificationTokenHash = undefined;
+  user.emailVerificationExpiresAt = undefined;
+  await user.save();
+
+  return user;
 }
 
 authRouter.post("/register", async (req, res) => {
@@ -158,22 +184,23 @@ authRouter.get("/verify-email", async (req, res) => {
     return redirectAfterVerification(res, "invalid");
   }
 
-  const tokenHash = createHash("sha256").update(token).digest("hex");
-  const user = await User.findOne({
-    emailVerificationTokenHash: tokenHash,
-    emailVerificationExpiresAt: { $gt: new Date() },
-  }).select("+emailVerificationTokenHash +emailVerificationExpiresAt");
+  return redirectAfterVerification(res, undefined, token);
+});
+
+authRouter.post("/verify-email", async (req, res) => {
+  const token = typeof req.body?.token === "string" ? req.body.token : "";
+  const user = await verifyEmailToken(token);
 
   if (!user) {
-    return redirectAfterVerification(res, "invalid");
+    return res.status(400).json({
+      message: "This verification link is invalid or has expired",
+    });
   }
 
-  user.emailVerified = true;
-  user.emailVerificationTokenHash = undefined;
-  user.emailVerificationExpiresAt = undefined;
-  await user.save();
-
-  return redirectAfterVerification(res, "success");
+  return res.json({
+    token: createToken(user),
+    user: serializeUser(user),
+  });
 });
 
 authRouter.post("/login", async (req, res) => {
