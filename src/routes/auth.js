@@ -61,6 +61,36 @@ async function sendVerificationEmail(user, token) {
   }
 }
 
+async function sendPasswordResetEmail(user, token) {
+  const resetUrl = new URL("/auth/reset-password", getRequiredEnv("FRONTEND_URL"));
+  resetUrl.searchParams.set("token", token);
+  const emailFrom = getRequiredEnv("EMAIL_FROM").trim();
+  const senderMatch = emailFrom.match(/^(.*?)\s*<([^<>]+)>$/);
+  const sender = senderMatch
+    ? { name: senderMatch[1].trim(), email: senderMatch[2].trim() }
+    : { email: emailFrom };
+  const safeName = escapeHtml(user.name);
+  const response = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: {
+      "api-key": getRequiredEnv("BREVO_API_KEY"),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      sender,
+      to: [{ email: user.email, name: user.name }],
+      subject: "Reset your password",
+      htmlContent: `<p>Hi ${safeName},</p><p>We received a request to reset your password.</p><p><a href="${resetUrl.toString()}">Reset password</a></p><p>This link expires in 1 hour. If you did not request this, you can ignore this email.</p>`,
+      textContent: `Hi ${user.name},\n\nReset your password using this link:\n${resetUrl.toString()}\n\nThis link expires in 1 hour. If you did not request this, you can ignore this email.`,
+    }),
+  });
+
+  if (!response.ok) {
+    const details = (await response.text()).slice(0, 500);
+    throw new Error(`Brevo rejected password reset email with status ${response.status}: ${details}`);
+  }
+}
+
 function redirectAfterVerification(res, status, token) {
   const frontendUrl = new URL("/auth/confirm", getRequiredEnv("FRONTEND_URL"));
   if (status) frontendUrl.searchParams.set("emailVerification", status);
@@ -259,8 +289,70 @@ authRouter.post("/change-password", requireAuth, async (req, res) => {
   return res.json({ message: "Password changed successfully" });
 });
 
-authRouter.post("/forgot-password", (_req, res) => {
-  return res.status(503).json({
-    message: "Password reset email delivery is not configured",
+authRouter.post("/forgot-password", async (req, res) => {
+  const email =
+    typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return res.status(400).json({ message: "A valid email is required" });
+  }
+
+  const user = await User.findOne({ email });
+  if (!user) {
+    return res.json({
+      message: "If an account exists for this email, a password reset link will be sent.",
+    });
+  }
+
+  const token = randomBytes(32).toString("hex");
+  user.passwordResetTokenHash = createHash("sha256").update(token).digest("hex");
+  user.passwordResetExpiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  await user.save();
+
+  try {
+    await sendPasswordResetEmail(user, token);
+  } catch (error) {
+    user.passwordResetTokenHash = undefined;
+    user.passwordResetExpiresAt = undefined;
+    await user.save();
+    console.error("Password reset email delivery failed:", error.message);
+    return res.status(502).json({
+      message: "Could not send password reset email. Please try again.",
+    });
+  }
+
+  return res.json({
+    message: "If an account exists for this email, a password reset link will be sent.",
   });
+});
+
+authRouter.post("/reset-password", async (req, res) => {
+  const token = typeof req.body?.token === "string" ? req.body.token : "";
+  const newPassword =
+    typeof req.body?.newPassword === "string" ? req.body.newPassword : "";
+
+  if (!/^[a-f0-9]{64}$/i.test(token)) {
+    return res.status(400).json({ message: "This password reset link is invalid or has expired" });
+  }
+
+  if (newPassword.length < 8 || Buffer.byteLength(newPassword, "utf8") > 72) {
+    return res.status(400).json({ message: "Password must be 8–72 bytes long" });
+  }
+
+  const tokenHash = createHash("sha256").update(token.toLowerCase()).digest("hex");
+  const user = await User.findOne({
+    passwordResetTokenHash: tokenHash,
+    passwordResetExpiresAt: { $gt: new Date() },
+  }).select("+passwordResetTokenHash +passwordResetExpiresAt +passwordHash");
+
+  if (!user) {
+    return res.status(400).json({ message: "This password reset link is invalid or has expired" });
+  }
+
+  user.passwordHash = await bcrypt.hash(newPassword, 12);
+  user.passwordResetTokenHash = undefined;
+  user.passwordResetExpiresAt = undefined;
+  await user.save();
+
+  return res.json({ message: "Password reset successfully" });
 });
